@@ -56,10 +56,15 @@ jobs:
         shell: pwsh
         run: |
           git clone --depth 1 https://github.com/tshino/softcam.git
+          # msbuild is not on PATH in the pwsh step; locate it with vswhere.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -prerelease -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw "MSBuild.exe not found via vswhere" }
+          Write-Host "Using $msbuild"
           # Softcam is a Visual Studio solution (no CMake). Retry with the VS 2026 toolset if its default (v143) is missing.
           function Build-Sln($sln) {
-            msbuild $sln /m /p:Configuration=Release /p:Platform=x64
-            if ($LASTEXITCODE -ne 0) { msbuild $sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 }
+            & $msbuild $sln /m /p:Configuration=Release /p:Platform=x64
+            if ($LASTEXITCODE -ne 0) { & $msbuild $sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 }
             if ($LASTEXITCODE -ne 0) { throw "msbuild failed: $sln" }
           }
           Build-Sln softcam/softcam.sln
