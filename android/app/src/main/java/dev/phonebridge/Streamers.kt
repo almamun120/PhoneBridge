@@ -58,14 +58,14 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
         val ch = cm.getCameraCharacteristics(id)
         val rot = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         chars = ch
-        val (w, h) = pickSize(ch, Settings.profile)
+        val (w, vh) = pickSize(ch, Settings.profile)
         val fps = Settings.fps
         val ranges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         fpsRange = ranges?.filter { it.upper == fps }?.minByOrNull { it.lower }
             ?: ranges?.filter { it.upper <= fps }?.maxByOrNull { it.upper }
-        val fmt = MediaFormat.createVideoFormat("video/avc", w, h).apply {
+        val fmt = MediaFormat.createVideoFormat("video/avc", w, vh).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, w * h * fps / 7)
+            setInteger(MediaFormat.KEY_BIT_RATE, w * vh * fps / 7)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
@@ -75,7 +75,7 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
         c.start()
         codec = c; surf = s; run = true
         drain = thread { drainLoop(c) }
-        val info = "INFO:$w:$h:$rot:${if (front) 1 else 0}".toByteArray()
+        val info = "INFO:$w:$vh:$rot:${if (front) 1 else 0}".toByteArray()
         send(T.CTRL, info, info.size)
         cm.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) {

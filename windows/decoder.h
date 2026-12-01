@@ -6,8 +6,8 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mferror.h>
+#include <strmif.h>   // ICodecAPI (newer SDKs: icodecapi.h clashes with strmif.h)
 #include <codecapi.h>
-#include <icodecapi.h>
 #include <wmcodecdsp.h>
 #include <wrl/client.h>
 #include <thread>

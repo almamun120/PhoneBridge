@@ -10,6 +10,7 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <thread>
+#include <string>
 #include "shared.h"
 using Microsoft::WRL::ComPtr;
 
@@ -19,6 +20,7 @@ static const GUID kPinVideoCapture = {0xFB6C4281, 0x0353, 0x11D1, {0x90, 0x5F, 0
 static HMODULE g_mod;
 
 #define IUNK_BASE(Self) \
+public: \
     LONG ref_ = 1; \
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); } \
     ULONG STDMETHODCALLTYPE Release() override { LONG r = InterlockedDecrement(&ref_); if (!r) delete this; return r; }
@@ -144,20 +146,24 @@ class Factory : public IClassFactory {
     HRESULT STDMETHODCALLTYPE LockServer(BOOL) override { return S_OK; }
 };
 
+#pragma comment(linker, "/EXPORT:DllGetClassObject,PRIVATE")
+#pragma comment(linker, "/EXPORT:DllCanUnloadNow,PRIVATE")
+#pragma comment(linker, "/EXPORT:DllRegisterServer,PRIVATE")
+#pragma comment(linker, "/EXPORT:DllUnregisterServer,PRIVATE")
 BOOL WINAPI DllMain(HMODULE h, DWORD, LPVOID) { g_mod = h; return TRUE; }
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID c, REFIID r, void** o) {
+STDAPI DllGetClassObject(REFCLSID c, REFIID r, LPVOID* o) {
     if (c != CLSID_PBSource) return CLASS_E_CLASSNOTAVAILABLE;
     Factory* f = new Factory(); HRESULT hr = f->QueryInterface(r, o); f->Release(); return hr;
 }
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllCanUnloadNow() { return S_FALSE; }
+STDAPI DllCanUnloadNow() { return S_FALSE; }
 static const wchar_t* kKey = L"Software\\Classes\\CLSID\\{7E1C3A52-5B0D-4F6A-9C3E-2A4D8B1F0E77}";
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllRegisterServer() {  // run `regsvr32` as Administrator
+extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() {  // run `regsvr32` as Administrator
     wchar_t path[MAX_PATH]; GetModuleFileNameW(g_mod, path, MAX_PATH);
     std::wstring k = std::wstring(kKey) + L"\\InprocServer32";
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, k.c_str(), nullptr, REG_SZ, path, (DWORD)((wcslen(path) + 1) * 2))) return E_ACCESSDENIED;
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, k.c_str(), L"ThreadingModel", REG_SZ, L"Both", 10);
     return S_OK;
 }
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllUnregisterServer() {
+extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer() {
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, kKey); return S_OK;
 }
