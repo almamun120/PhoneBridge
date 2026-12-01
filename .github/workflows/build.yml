@@ -62,12 +62,13 @@ jobs:
           if (-not $msbuild) { throw "MSBuild.exe not found via vswhere" }
           Write-Host "Using $msbuild"
           # Softcam is a Visual Studio solution (no CMake). Retry with the VS 2026 toolset if its default (v143) is missing.
-          function Build-Sln($sln) {
-            & $msbuild $sln /m /p:Configuration=Release /p:Platform=x64
-            if ($LASTEXITCODE -ne 0) { & $msbuild $sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 }
+          function Build-Sln($sln, [string[]]$target = @()) {
+            & $msbuild $sln /m /p:Configuration=Release /p:Platform=x64 @target
+            if ($LASTEXITCODE -ne 0) { & $msbuild $sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 @target }
             if ($LASTEXITCODE -ne 0) { throw "msbuild failed: $sln" }
           }
-          Build-Sln softcam/softcam.sln
+          # Build only the DLL (skip softcam's test projects: they need NuGet packages).
+          Build-Sln softcam/softcam.sln '/t:softcam'
           Build-Sln softcam/examples/softcam_installer/softcam_installer.sln
       - name: Download adb (platform-tools)
         shell: pwsh
