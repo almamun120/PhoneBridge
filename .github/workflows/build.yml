@@ -53,10 +53,17 @@ jobs:
           cmake -S windows -B windows/build -A x64
           cmake --build windows/build --config Release
       - name: Build Softcam (Windows 10 virtual camera, MIT)
+        shell: pwsh
         run: |
           git clone --depth 1 https://github.com/tshino/softcam.git
-          cmake -S softcam -B softcam/build -A x64
-          cmake --build softcam/build --config Release
+          # Softcam is a Visual Studio solution (no CMake). Retry with the VS 2026 toolset if its default (v143) is missing.
+          function Build-Sln($sln) {
+            msbuild $sln /m /p:Configuration=Release /p:Platform=x64
+            if ($LASTEXITCODE -ne 0) { msbuild $sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 }
+            if ($LASTEXITCODE -ne 0) { throw "msbuild failed: $sln" }
+          }
+          Build-Sln softcam/softcam.sln
+          Build-Sln softcam/examples/softcam_installer/softcam_installer.sln
       - name: Download adb (platform-tools)
         shell: pwsh
         run: |
@@ -67,7 +74,7 @@ jobs:
         run: |
           New-Item -ItemType Directory dist, dist/adb | Out-Null
           Copy-Item windows/build/Release/phonebridge.exe, windows/build/Release/phonebridge_gui.exe, windows/build/Release/phonebridge_vcam.dll dist
-          Get-ChildItem softcam/build -Recurse -Include softcam.dll, softcam_installer.exe | Copy-Item -Destination dist -Force
+          Get-ChildItem softcam -Recurse -Include softcam.dll, softcam_installer.exe | Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Copy-Item -Destination dist -Force
           Copy-Item pt/platform-tools/adb.exe, pt/platform-tools/AdbWin*.dll dist/adb
           Get-ChildItem dist -Recurse
       - name: Sign binaries (only if WIN_CERT_BASE64 secret is set)
