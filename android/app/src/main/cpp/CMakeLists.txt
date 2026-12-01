@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+project(rnnoise_jni C CXX)
+file(GLOB RN_SRC rnnoise/src/*.c)
+list(FILTER RN_SRC EXCLUDE REGEX "dump_|write_weights|demo|train")
+add_library(rnnoise_jni SHARED rnnoise_jni.cpp ${RN_SRC})
+target_include_directories(rnnoise_jni PRIVATE rnnoise/include rnnoise/src)
+target_compile_options(rnnoise_jni PRIVATE -O3 -ffast-math)
