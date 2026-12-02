@@ -3,18 +3,21 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <initguid.h>
+#include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <string>
 #include <thread>
 #include <vector>
 
 enum { ID_TOKEN = 100, ID_PROFILE, ID_FPS, ID_VCAM, ID_MIRROR, ID_FLIPV, ID_FLIP, ID_DRIVER, ID_START, ID_STOP,
-       ID_TORCH_ON, ID_TORCH_OFF, ID_SWITCH, ID_RN_ON, ID_RN_OFF, ID_ZOOM, ID_EV, ID_LOG, ID_TRAY_SHOW, ID_TRAY_EXIT };
+       ID_TORCH_ON, ID_TORCH_OFF, ID_SWITCH, ID_RN_ON, ID_RN_OFF, ID_ZOOM, ID_EV, ID_SPKIN, ID_MICOUT, ID_LOG, ID_TRAY_SHOW, ID_TRAY_EXIT };
 static const UINT WM_LOG = WM_APP + 1, WM_TRAY = WM_APP + 2;
 static HWND g_wnd, g_log; static HANDLE g_proc, g_in; static NOTIFYICONDATAW g_nid;
 
 static std::wstring appData() { wchar_t p[MAX_PATH] = {}; GetEnvironmentVariableW(L"APPDATA", p, MAX_PATH); std::wstring d = std::wstring(p) + L"\\PhoneBridge"; CreateDirectoryW(d.c_str(), nullptr); return d; }
 static std::wstring exeDir() { wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH); std::wstring s = p; return s.substr(0, s.find_last_of(L'\\')); }
-static std::wstring getText(int id) { wchar_t b[128] = {}; GetDlgItemTextW(g_wnd, id, b, 128); return b; }
+static std::wstring getText(int id) { wchar_t b[256] = {}; GetDlgItemTextW(g_wnd, id, b, 256); std::wstring s = b; while (!s.empty() && s.back() == L' ') s.pop_back(); return s; }
 static bool checked(int id) { return IsDlgButtonChecked(g_wnd, id) == BST_CHECKED; }
 static int sel(int id) { return (int)SendDlgItemMessageW(g_wnd, id, CB_GETCURSEL, 0, 0); }
 static void logAppend(const std::wstring& s) { int n = GetWindowTextLengthW(g_log); SendMessageW(g_log, EM_SETSEL, n, n); SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)s.c_str()); }
@@ -27,6 +30,8 @@ static void saveIni() {
     WritePrivateProfileStringW(L"gui", L"token", tok.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"gui", L"profile", std::to_wstring(sel(ID_PROFILE)).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"gui", L"fps", std::to_wstring(sel(ID_FPS)).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"gui", L"spkin", getText(ID_SPKIN).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"gui", L"micout", getText(ID_MICOUT).c_str(), ini.c_str());
     for (int i = 0; i < 5; i++) WritePrivateProfileStringW(L"gui", kBools[i], checked(kBoolIds[i]) ? L"1" : L"0", ini.c_str());
     FILE* f = _wfopen((appData() + L"\\token.txt").c_str(), L"w"); if (f) { fputws(tok.c_str(), f); fclose(f); }
 }
@@ -42,6 +47,10 @@ static void startProc() {
     if (checked(ID_FLIP)) cmd += L" --flip";
     if (checked(ID_DRIVER)) cmd += L" --driver";
     if (!tok.empty()) cmd += L" --token " + tok;
+    // audio devices: names contain spaces, so they MUST be quoted (the exe's argv parser takes one value per switch)
+    std::wstring spkIn = getText(ID_SPKIN), micOut = getText(ID_MICOUT);
+    if (!spkIn.empty()) cmd += L" --spk-in \"" + spkIn + L"\"";
+    if (!micOut.empty()) cmd += L" --mic-out \"" + micOut + L"\"";
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE inR, inW, errR, errW;
     CreatePipe(&inR, &inW, &sa, 0); SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
@@ -76,6 +85,28 @@ static void tray(bool on) {
     } else { Shell_NotifyIconW(NIM_DELETE, &g_nid); ShowWindow(g_wnd, SW_SHOW); ShowWindow(g_wnd, SW_RESTORE); SetForegroundWindow(g_wnd); }
 }
 
+// Fill an (editable) combo box with the names of the active audio endpoints. Substring match is used by phonebridge.exe.
+static void fillDevices(int id, EDataFlow flow) {
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en) return;
+    IMMDeviceCollection* col = nullptr; UINT n = 0;
+    if (SUCCEEDED(en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col)) && col) {
+        col->GetCount(&n);
+        for (UINT i = 0; i < n; i++) {
+            IMMDevice* d = nullptr; if (FAILED(col->Item(i, &d)) || !d) continue;
+            IPropertyStore* ps = nullptr;
+            if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+                PROPVARIANT v; PropVariantInit(&v);
+                if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &v)) && v.pwszVal) SendDlgItemMessageW(g_wnd, id, CB_ADDSTRING, 0, (LPARAM)v.pwszVal);
+                PropVariantClear(&v); ps->Release();
+            }
+            d->Release();
+        }
+        col->Release();
+    }
+    en->Release();
+}
+
 static void build(HWND h) {
     std::wstring ini = appData() + L"\\gui.ini";
     auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD st, int x, int y, int w, int hh, int id) {
@@ -92,24 +123,32 @@ static void build(HWND h) {
     c = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 70, 200, 100, ID_FPS);
     for (auto s : {L"15 fps", L"30 fps"}) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)s);
     SendMessageW(c, CB_SETCURSEL, GetPrivateProfileIntW(L"gui", L"fps", 1, ini.c_str()), 0);
+    label(L"PC sound -> phone", 10, 100);   // phonebridge.exe --spk-in: capture device that carries the PC sound (e.g. "CABLE-A Output")
+    c = mk(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, 125, 100, 295, 200, ID_SPKIN);
+    fillDevices(ID_SPKIN, eCapture);
+    { wchar_t b[256] = {}; GetPrivateProfileStringW(L"gui", L"spkin", L"CABLE-A Output", b, 256, ini.c_str()); SetDlgItemTextW(h, ID_SPKIN, b); }
+    label(L"Phone mic -> PC", 10, 130);     // phonebridge.exe --mic-out: playback device that feeds the virtual mic (e.g. "CABLE Input")
+    c = mk(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, 125, 130, 295, 200, ID_MICOUT);
+    fillDevices(ID_MICOUT, eRender);
+    { wchar_t b[256] = {}; GetPrivateProfileStringW(L"gui", L"micout", L"CABLE Input", b, 256, ini.c_str()); SetDlgItemTextW(h, ID_MICOUT, b); }
     const wchar_t* names[] = {L"Virtual camera", L"Mirror image", L"Flip vertical", L"Flip (Win10 upside-down fix)", L"Use kernel driver (else VB-Cable)"};
     for (int i = 0; i < 5; i++) {
-        mk(L"BUTTON", names[i], BS_AUTOCHECKBOX, 10, 100 + i * 22, 320, 20, kBoolIds[i]);
+        mk(L"BUTTON", names[i], BS_AUTOCHECKBOX, 10, 160 + i * 22, 320, 20, kBoolIds[i]);
         CheckDlgButton(h, kBoolIds[i], GetPrivateProfileIntW(L"gui", kBools[i], i == 0 ? 1 : 0, ini.c_str()) ? BST_CHECKED : BST_UNCHECKED);
     }
-    mk(L"BUTTON", L"Start", BS_PUSHBUTTON, 10, 218, 100, 28, ID_START); mk(L"BUTTON", L"Stop", BS_PUSHBUTTON, 120, 218, 100, 28, ID_STOP);
-    mk(L"BUTTON", L"Torch ON", BS_PUSHBUTTON, 10, 256, 100, 26, ID_TORCH_ON); mk(L"BUTTON", L"Torch OFF", BS_PUSHBUTTON, 120, 256, 100, 26, ID_TORCH_OFF);
-    mk(L"BUTTON", L"Switch camera", BS_PUSHBUTTON, 230, 256, 110, 26, ID_SWITCH);
-    mk(L"BUTTON", L"RNNoise ON", BS_PUSHBUTTON, 10, 288, 100, 26, ID_RN_ON); mk(L"BUTTON", L"RNNoise OFF", BS_PUSHBUTTON, 120, 288, 100, 26, ID_RN_OFF);
-    label(L"Zoom", 10, 322);
-    c = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 322, 100, 150, ID_ZOOM);
+    mk(L"BUTTON", L"Start", BS_PUSHBUTTON, 10, 278, 100, 28, ID_START); mk(L"BUTTON", L"Stop", BS_PUSHBUTTON, 120, 278, 100, 28, ID_STOP);
+    mk(L"BUTTON", L"Torch ON", BS_PUSHBUTTON, 10, 316, 100, 26, ID_TORCH_ON); mk(L"BUTTON", L"Torch OFF", BS_PUSHBUTTON, 120, 316, 100, 26, ID_TORCH_OFF);
+    mk(L"BUTTON", L"Switch camera", BS_PUSHBUTTON, 230, 316, 110, 26, ID_SWITCH);
+    mk(L"BUTTON", L"RNNoise ON", BS_PUSHBUTTON, 10, 348, 100, 26, ID_RN_ON); mk(L"BUTTON", L"RNNoise OFF", BS_PUSHBUTTON, 120, 348, 100, 26, ID_RN_OFF);
+    label(L"Zoom", 10, 382);
+    c = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 382, 100, 150, ID_ZOOM);
     for (auto s : {L"1x", L"1.5x", L"2x", L"3x", L"4x"}) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)s);
     SendMessageW(c, CB_SETCURSEL, 0, 0);
-    label(L"Brightness (EV)", 10, 350);
-    c = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 350, 100, 150, ID_EV);
+    label(L"Brightness (EV)", 10, 410);
+    c = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 125, 410, 100, 150, ID_EV);
     for (auto s : {L"-2", L"-1", L"0", L"+1", L"+2"}) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)s);
     SendMessageW(c, CB_SETCURSEL, 2, 0);
-    g_log = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 10, 384, 410, 170, ID_LOG);
+    g_log = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 10, 444, 410, 170, ID_LOG);
     EnumChildWindows(h, [](HWND ch, LPARAM) -> BOOL { SendMessageW(ch, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE); return TRUE; }, 0);
 }
 
@@ -151,12 +190,13 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     InitCommonControls();
     WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = inst; wc.lpszClassName = L"PhoneBridgeGui";
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
     CreateWindowW(wc.lpszClassName, L"PhoneBridge", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-                  CW_USEDEFAULT, CW_USEDEFAULT, 450, 610, nullptr, nullptr, inst, nullptr);
+                  CW_USEDEFAULT, CW_USEDEFAULT, 450, 670, nullptr, nullptr, inst, nullptr);
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return 0;
 }

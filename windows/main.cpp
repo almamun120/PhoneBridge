@@ -89,7 +89,8 @@ static void captureLoop(IMMDevice* d) {  // Windows endpoint -> phone speaker
     IAudioClient* ac; IAudioCaptureClient* cc;
     if (FAILED(d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac))) return;
     WAVEFORMATEX w = fmt48k();
-    if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, kFlags, 1000000, 0, &w, nullptr))) return;
+    HRESULT hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, kFlags, 1000000, 0, &w, nullptr);
+    if (FAILED(hr)) { fprintf(stderr, "speaker capture: cannot open device (0x%08lx)\n", hr); return; }
     ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cc); ac->Start();
     while (g_run) {
         UINT32 n = 0; cc->GetNextPacketSize(&n);
@@ -225,7 +226,10 @@ int main(int argc, char** argv) {
     if (drv == INVALID_HANDLE_VALUE) {
         if (IMMDevice* d = findDevice(eRender, W(micOut))) haveRend = rend.init(d);
         if (!haveRend) fprintf(stderr, "mic output device '%s' not found (install VB-Cable)\n", micOut.c_str());
-        if (!spkIn.empty()) if (IMMDevice* d = findDevice(eCapture, W(spkIn))) cap = std::thread(captureLoop, d);
+        if (!spkIn.empty()) {
+            if (IMMDevice* d = findDevice(eCapture, W(spkIn))) { cap = std::thread(captureLoop, d); fprintf(stderr, "PC sound -> phone: capturing '%s'\n", spkIn.c_str()); }
+            else fprintf(stderr, "speaker capture device '%s' not found (Windows Sound > Recording tab: use the exact name, e.g. \"CABLE-A Output\")\n", spkIn.c_str());
+        }
     }
 
     std::thread cin_t([] {

@@ -12,7 +12,7 @@ target_link_libraries(phonebridge ws2_32 ole32 uuid advapi32 mfplat mf mfuuid wm
 
 add_executable(phonebridge_gui WIN32 gui.cpp)
 target_compile_definitions(phonebridge_gui PRIVATE UNICODE _UNICODE)
-target_link_libraries(phonebridge_gui comctl32 shell32 user32 gdi32)
+target_link_libraries(phonebridge_gui comctl32 shell32 user32 gdi32 ole32 uuid)
 
 add_library(phonebridge_vcam SHARED vcam/vcam_source.cpp)
 target_link_libraries(phonebridge_vcam mfplat mf mfuuid ole32 uuid advapi32 strmiids)

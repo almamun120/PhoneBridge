@@ -18,6 +18,7 @@ import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 const val PORT = 5000
+private var reporterInstalled = false
 
 /** Foreground service: listens on 127.0.0.1:5000 (reached from the PC via `adb forward`). First packet must be AUTH(token). */
 class StreamService : Service() {
@@ -36,6 +37,7 @@ class StreamService : Service() {
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         if (i?.action == "STOP") { stopSelf(); return START_NOT_STICKY }
         Settings.load(this)
+        installCrashReporter()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("pb", "PhoneBridge", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 0, Intent(this, StreamService::class.java).setAction("STOP"),
@@ -67,12 +69,25 @@ class StreamService : Service() {
 
     private fun note(msg: String) { val b = msg.toByteArray(); send(T.CTRL, b, b.size) }
 
+    /** A crash used to be invisible (the PC only saw "[disconnected]"). Now the stack trace is pushed to the PC log before the process dies. */
+    private fun installCrashReporter() {
+        if (reporterInstalled) return
+        reporterInstalled = true
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { note("CRASH in ${t.name}: $e | " + e.stackTrace.take(5).joinToString(" <- ")) } catch (_: Throwable) {}
+            prev?.uncaughtException(t, e)
+        }
+    }
+
     private fun acceptLoop() {
-        val s = ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1"))
+        val s = try {
+            ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 1) }
+        } catch (e: IOException) { return }
         server = s
         while (true) {
             val c = try { s.accept() } catch (e: IOException) { break }
-            session(c)
+            try { session(c) } catch (e: Exception) { /* one bad session must not take the whole service down */ }
         }
     }
 
@@ -113,7 +128,7 @@ class StreamService : Service() {
                 val p = ByteArray(len); inp.readFully(p)
                 when (type) {
                     T.SPK -> spk?.write(p)
-                    T.CTRL -> try { control(String(p)) } catch (e: Exception) { note("ERR:${e.message}") }
+                    T.CTRL -> try { control(String(p)) } catch (e: Throwable) { note("ERR:${e.javaClass.simpleName} ${e.message}") }
                 }
             }
         } catch (_: IOException) {
@@ -135,8 +150,8 @@ class StreamService : Service() {
             "VIDEO" -> if (on) video?.start(Settings.front) else video?.stop()
             "MIC" -> if (on) mic?.start() else mic?.stop()
             "SPK" -> if (on && spk == null) spk = SpeakerPlayer() else if (!on) { spk?.stop(); spk = null }
-            "PROFILE" -> p.getOrNull(1)?.toIntOrNull()?.let { Settings.setInt(this, "profile", it); if (video?.active == true) video?.start(Settings.front) }
-            "FPS" -> p.getOrNull(1)?.toIntOrNull()?.let { Settings.setInt(this, "fps", it); if (video?.active == true) video?.start(Settings.front) }
+            "PROFILE" -> p.getOrNull(1)?.toIntOrNull()?.let { Settings.setInt(this, "profile", it); video?.reconfigure() }
+            "FPS" -> p.getOrNull(1)?.toIntOrNull()?.let { Settings.setInt(this, "fps", it); video?.reconfigure() }
             "ZOOM" -> p.getOrNull(1)?.toFloatOrNull()?.let { video?.setZoom(it / 100f) }
             "EV" -> p.getOrNull(1)?.toIntOrNull()?.let { video?.setEv(it) }
             "FILTER" -> if (p.size >= 3) Settings.set(this, p[1], p[2] == "1")

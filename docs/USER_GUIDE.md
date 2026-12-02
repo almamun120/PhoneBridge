@@ -12,7 +12,7 @@
    Also tap **Allow unrestricted battery** so Android does not kill it in the background.
 4. The phone shows a **pairing code**. Open **PhoneBridge** on the PC, type the code in *Pairing code*, tick *Virtual camera*, press **Start**.
 5. In Zoom/Teams/OBS choose camera **PhoneBridge Camera** (Windows 10: the Softcam camera).
-   Microphone/speaker: install VB-Cable (or the PhoneBridge driver when available) — see README.
+   Microphone/speaker: install VB-Cable. In the GUI, *PC sound -> phone* = capture device (e.g. `CABLE-A Output`; set Windows playback to `CABLE-A Input`), *Phone mic -> PC* = `CABLE Input` (apps record from `CABLE Output`).
 
 ## 3. Everyday use / প্রতিদিনের ব্যবহার
 * The PC app waits for the phone and reconnects automatically after unplug/replug.

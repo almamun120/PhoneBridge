@@ -22,13 +22,16 @@ object T { const val VIDEO = 1; const val MIC = 2; const val SPK = 3; const val 
 class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
     private val ht = HandlerThread("cam").apply { start() }
     private val h = Handler(ht.looper)
-    private var dev: CameraDevice? = null
-    private var sess: CameraCaptureSession? = null
+    @Volatile private var dev: CameraDevice? = null
+    @Volatile private var sess: CameraCaptureSession? = null
     private var codec: MediaCodec? = null
     private var surf: Surface? = null
     private var req: CaptureRequest.Builder? = null
     private var drain: Thread? = null
     @Volatile private var run = false
+    @Volatile private var gen = 0            // bumped by every start()/stop(); async callbacks of an older generation must do nothing
+    @Volatile private var curProfile = -1
+    @Volatile private var curFps = -1
     @Volatile private var torch = false
     var front = false; private set
     private var fpsRange: Range<Int>? = null
@@ -51,8 +54,14 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
         return cm.cameraIdList.first { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want }
     }
 
+    private fun err(what: String, e: Throwable?) {
+        val m = "ERR:$what:${e?.javaClass?.simpleName ?: ""} ${e?.message ?: ""}".toByteArray()
+        try { send(T.CTRL, m, m.size) } catch (_: Exception) {}
+    }
+
     @Synchronized fun start(front: Boolean) {
         stop()
+        val g = gen                       // stop() bumped it: callbacks of any earlier start() are now stale
         this.front = front
         val id = camId(front)
         val ch = cm.getCameraCharacteristics(id)
@@ -60,6 +69,7 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
         chars = ch
         val (w, vh) = pickSize(ch, Settings.profile)
         val fps = Settings.fps
+        curProfile = Settings.profile; curFps = fps
         val ranges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         fpsRange = ranges?.filter { it.upper == fps }?.minByOrNull { it.lower }
             ?: ranges?.filter { it.upper <= fps }?.maxByOrNull { it.upper }
@@ -68,30 +78,47 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
             setInteger(MediaFormat.KEY_BIT_RATE, w * vh * fps / 7)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger("prepend-sps-pps-to-idr-frames", 1)   // every key frame is decodable on its own
         }
         val c = MediaCodec.createEncoderByType("video/avc")
-        c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val s = c.createInputSurface()
-        c.start()
+        val s: Surface = try {
+            c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val sf = c.createInputSurface()
+            c.start()
+            sf
+        } catch (e: Exception) { try { c.release() } catch (_: Exception) {}; throw e }
         codec = c; surf = s; run = true
-        drain = thread { drainLoop(c) }
+        drain = thread { drainLoop(c, g) }
         val info = "INFO:$w:$vh:$rot:${if (front) 1 else 0}".toByteArray()
         send(T.CTRL, info, info.size)
         cm.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) {
+                if (g != gen || !run) { try { d.close() } catch (_: Exception) {}; return }   // superseded while opening
                 dev = d
-                d.createCaptureSession(listOf(s), object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(cs: CameraCaptureSession) {
-                        sess = cs
-                        req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply { addTarget(s) }
-                        applyRequest()
-                    }
-                    override fun onConfigureFailed(cs: CameraCaptureSession) {}
-                }, h)
+                try {
+                    d.createCaptureSession(listOf(s), object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(cs: CameraCaptureSession) {
+                            if (g != gen || !run) { try { cs.close() } catch (_: Exception) {}; return }
+                            sess = cs
+                            try {
+                                req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply { addTarget(s) }
+                                applyRequest()
+                            } catch (e: Exception) { err("camera-request", e) }
+                        }
+                        override fun onConfigureFailed(cs: CameraCaptureSession) { if (g == gen) err("camera-config", null) }
+                    }, h)
+                } catch (e: Exception) { err("camera-session", e) }   // never let a camera callback kill the app
             }
-            override fun onDisconnected(d: CameraDevice) { d.close() }
-            override fun onError(d: CameraDevice, e: Int) { d.close() }
+            override fun onDisconnected(d: CameraDevice) { try { d.close() } catch (_: Exception) {}; if (g == gen) err("camera", RuntimeException("disconnected")) }
+            override fun onError(d: CameraDevice, e: Int) { try { d.close() } catch (_: Exception) {}; if (g == gen) err("camera", RuntimeException("camera error code $e")) }
         }, h)
+    }
+
+    private val restartR = Runnable { if (run) try { start(front) } catch (e: Exception) { err("camera-restart", e) } }
+    /** Resolution/fps changed: restart once, a moment later, and only if it really differs (the PC re-sends PROFILE/FPS on every connect). */
+    fun reconfigure() {
+        if (!run || (Settings.profile == curProfile && Settings.fps == curFps)) return
+        h.removeCallbacks(restartR); h.postDelayed(restartR, 300)
     }
 
     private fun applyRequest() {
@@ -122,24 +149,29 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
     fun setZoom(z: Float) { zoom = z; if (sess != null) applyRequest() }
     fun setEv(v: Int) { ev = v; if (sess != null) applyRequest() }
 
-    fun switchCamera() { if (run) start(!front) else front = !front }
+    fun switchCamera() { if (run) { h.removeCallbacks(restartR); start(!front) } else front = !front }
 
-    private fun drainLoop(c: MediaCodec) {
+    private fun drainLoop(c: MediaCodec, g: Int) {
         val bi = MediaCodec.BufferInfo()
-        while (run) {
-            val i = try { c.dequeueOutputBuffer(bi, 10_000) } catch (e: Exception) { break }
-            if (i >= 0) {
-                val b = c.getOutputBuffer(i)!!
-                val a = ByteArray(bi.size)
-                b.position(bi.offset); b.get(a)
-                c.releaseOutputBuffer(i, false)
-                send(T.VIDEO, a, a.size)
+        try {
+            while (run && g == gen) {
+                val i = c.dequeueOutputBuffer(bi, 10_000)
+                if (i >= 0) {
+                    val b = c.getOutputBuffer(i)
+                    if (b != null && bi.size > 0) {
+                        val a = ByteArray(bi.size)
+                        b.position(bi.offset); b.get(a)
+                        send(T.VIDEO, a, a.size)
+                    }
+                    c.releaseOutputBuffer(i, false)
+                }
             }
-        }
+        } catch (_: Exception) { /* codec was stopped underneath us: normal on restart */ }
     }
 
     @Synchronized fun stop() {
-        run = false
+        run = false; gen++
+        h.removeCallbacks(restartR)
         try { sess?.close() } catch (_: Exception) {}
         try { dev?.close() } catch (_: Exception) {}
         sess = null; dev = null; req = null
@@ -149,7 +181,7 @@ class VideoStreamer(private val cm: CameraManager, private val send: Sender) {
         codec = null; surf = null
     }
 
-    fun release() { stop(); ht.quitSafely() }
+    fun release() { stop(); h.removeCallbacksAndMessages(null); ht.quitSafely() }
 }
 
 class MicStreamer(private val chain: FilterChain, private val send: Sender) {
@@ -161,24 +193,35 @@ class MicStreamer(private val chain: FilterChain, private val send: Sender) {
         if (run) return
         run = true
         t = thread {
-            val rate = 48000
-            val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val src = if (Settings.aec) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
-            val ar = AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, rate / 5 * 2))
-            val aec = if (Settings.aec && AcousticEchoCanceler.isAvailable())
-                AcousticEchoCanceler.create(ar.audioSessionId)?.also { it.enabled = true } else null
-            ar.startRecording()
-            val s = ShortArray(480); val bytes = ByteArray(960)
-            while (run) {
-                var n = 0
-                while (n < 480 && run) { val r = ar.read(s, n, 480 - n); if (r < 0) { run = false; break }; n += r }
-                if (n < 480) break
-                chain.process(s)
-                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(s)
-                send(T.MIC, bytes, 960)
+            var ar: AudioRecord? = null; var aec: AcousticEchoCanceler? = null
+            try {
+                val rate = 48000
+                val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val src = if (Settings.aec) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
+                val rec = AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, rate / 5 * 2))
+                ar = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("AudioRecord not initialised (mic busy / permission?)")
+                aec = if (Settings.aec && AcousticEchoCanceler.isAvailable())
+                    AcousticEchoCanceler.create(rec.audioSessionId)?.also { it.enabled = true } else null
+                rec.startRecording()
+                val s = ShortArray(480); val bytes = ByteArray(960)
+                while (run) {
+                    var n = 0
+                    while (n < 480 && run) { val r = rec.read(s, n, 480 - n); if (r < 0) { run = false; break }; n += r }
+                    if (n < 480) break
+                    chain.process(s)
+                    ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(s)
+                    send(T.MIC, bytes, 960)
+                }
+            } catch (e: Throwable) {
+                run = false
+                val m = "ERR:mic:${e.javaClass.simpleName} ${e.message}".toByteArray()
+                try { send(T.CTRL, m, m.size) } catch (_: Exception) {}
+            } finally {
+                try { ar?.stop() } catch (_: Exception) {}
+                try { ar?.release() } catch (_: Exception) {}
+                try { aec?.release() } catch (_: Exception) {}
             }
-            ar.stop(); ar.release(); aec?.release()
         }
     }
 
